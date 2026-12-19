@@ -6,23 +6,26 @@ import Connection from '../models/Connection.js';
 import { env } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { getRetentionCutoff } from '../jobs/purge.js';
 
 const router = express.Router();
+const MEDIA_CACHE_CONTROL = 'private, max-age=172800, immutable';
 
 async function findAcceptedChat(chatId, userId) {
-  const chat = await Chat.findById(chatId);
+  if (!mongoose.isValidObjectId(chatId)) return null;
+  const chat = await Chat.findById(chatId).select('participants').lean();
   if (!chat || !chat.participants.some((participant) => participant.toString() === userId)) {
     return null;
   }
 
-  const connection = await Connection.findOne({
+  const hasConnection = await Connection.exists({
     $or: [
       { requester: userId, recipient: mongoose.trusted({ $in: chat.participants }) },
       { recipient: userId, requester: mongoose.trusted({ $in: chat.participants }) },
     ],
     status: 'accepted',
   });
-  return connection ? chat : null;
+  return hasConnection ? chat : null;
 }
 
 router.post('/:chatId/upload', requireAuth, asyncHandler(async (req, res) => {
@@ -45,6 +48,7 @@ router.post('/:chatId/upload', requireAuth, asyncHandler(async (req, res) => {
   }
 
   const createdAt = new Date();
+  const expiresAt = new Date(createdAt.getTime() + env.RETENTION_HOURS * 3600000);
   const media = await Media.create({
     chat: chat._id,
     uploader: req.user.sub,
@@ -52,8 +56,8 @@ router.post('/:chatId/upload', requireAuth, asyncHandler(async (req, res) => {
     size: buffer.length,
     contentType: 'application/octet-stream',
     createdAt,
-    expiresAt: new Date(createdAt.getTime() + env.CHAT_VISIBLE_DAYS * 86400000),
-    purgeAt: new Date(createdAt.getTime() + env.DB_PURGE_DAYS * 86400000),
+    expiresAt,
+    purgeAt: expiresAt,
   });
 
   res.status(201).json({
@@ -64,21 +68,43 @@ router.post('/:chatId/upload', requireAuth, asyncHandler(async (req, res) => {
 }));
 
 router.get('/:mediaId', requireAuth, asyncHandler(async (req, res) => {
-  const media = await Media.findById(req.params.mediaId).populate('chat');
-  if (!media) return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
-  if (media.expiresAt <= new Date()) {
+  if (!mongoose.isValidObjectId(req.params.mediaId)) {
     return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
   }
-  const chat = media.chat;
-  const userId = req.user.sub;
-  const acceptedChat = await findAcceptedChat(chat._id, userId);
+
+  const media = await Media.findById(req.params.mediaId)
+    .select('chat contentType createdAt expiresAt')
+    .lean();
+  if (!media) return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
+
+  const now = new Date();
+  const cutoff = getRetentionCutoff(now);
+  if (media.expiresAt <= now || media.createdAt < cutoff) {
+    return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
+  }
+
+  const acceptedChat = await findAcceptedChat(media.chat, req.user.sub);
   if (!acceptedChat) return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
 
-  const blob = await Media.findById(req.params.mediaId).select('+data');
-  res.setHeader('Content-Type', blob.contentType || 'application/octet-stream');
-  res.setHeader('Cache-Control', 'no-store');
+  const etag = `"${media._id.toString()}"`;
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', MEDIA_CACHE_CONTROL);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.send(blob.data);
+
+  if (req.get('If-None-Match') === etag) {
+    return res.status(304).end();
+  }
+
+  const blob = await Media.findById(media._id).select('+data').lean();
+  if (!blob?.data) {
+    return res.status(404).json({ error: { code: 'MEDIA_NOT_FOUND', message: 'Media not found.' } });
+  }
+
+  const payload = Buffer.isBuffer(blob.data)
+    ? blob.data
+    : Buffer.from(blob.data.buffer, blob.data.byteOffset, blob.data.byteLength);
+  res.setHeader('Content-Type', blob.contentType || media.contentType || 'application/octet-stream');
+  res.send(payload);
 }));
 
 export default router;

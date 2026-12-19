@@ -13,11 +13,15 @@ const messageSchema = new mongoose.Schema({
   createdAt: { type: Date, default: Date.now },
   expiresAt: { type: Date, required: true },
   purgeAt: { type: Date, required: true, expires: 0 },
-}, {
-  indexes: [
-    { key: { chat: 1, createdAt: -1 } },
-    { key: { chat: 1, sender: 1, clientId: 1 }, unique: true, partialFilterExpression: { clientId: { $type: 'string' } } },
-  ],
 });
+
+messageSchema.index({ chat: 1, createdAt: -1, _id: -1 });
+messageSchema.index({ chat: 1, _id: -1 });
+messageSchema.index({ chat: 1, sender: 1, readAt: 1, createdAt: -1 });
+messageSchema.index({ createdAt: 1 });
+messageSchema.index(
+  { chat: 1, sender: 1, clientId: 1 },
+  { unique: true, partialFilterExpression: { clientId: { $type: 'string' } } },
+);
 
 export default mongoose.models.Message || mongoose.model('Message', messageSchema);

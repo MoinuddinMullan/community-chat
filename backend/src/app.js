@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import helmet from 'helmet';
 import mongoose from 'mongoose';
@@ -18,6 +19,12 @@ const localDevelopmentOrigin = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::
 app.set('trust proxy', Number(env.TRUST_PROXY || 0));
 app.disable('x-powered-by');
 app.use(helmet({ crossOriginResourcePolicy: false, contentSecurityPolicy: false }));
+app.use(compression({
+  filter(req, res) {
+    if (req.path.startsWith('/api/media')) return false;
+    return compression.filter(req, res);
+  },
+}));
 app.use(cors({
   origin(origin, callback) {
     if (!origin) return callback(null, false);

@@ -14,8 +14,9 @@ const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(32),
   ACCESS_TOKEN_MINUTES: z.coerce.number().default(15),
   REFRESH_TOKEN_DAYS: z.coerce.number().default(30),
-  CHAT_VISIBLE_DAYS: z.coerce.number().default(7),
-  DB_PURGE_DAYS: z.coerce.number().default(10.5),
+  CHAT_VISIBLE_DAYS: z.coerce.number().default(2),
+  DB_PURGE_DAYS: z.coerce.number().default(2),
+  RETENTION_HOURS: z.coerce.number().positive().default(48),
   MAX_IMAGE_BYTES: z.coerce.number().default(5_242_880),
   TRUST_PROXY: z.coerce.number().default(0),
 });

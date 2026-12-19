@@ -11,6 +11,12 @@ import { requireAuth } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { validateBody } from '../middleware/validate.js';
 import { toMessageDto } from '../utils/dto.js';
+import { getRetentionCutoff, maybePurgeExpiredRecords } from '../jobs/purge.js';
+
+const DEFAULT_HISTORY_LIMIT = 40;
+const MAX_HISTORY_LIMIT = 100;
+const MESSAGE_PROJECTION = '_id chat sender type payload imageUrl caption media clientId createdAt expiresAt readAt';
+const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 
 const router = express.Router();
 
@@ -53,99 +59,175 @@ function emitToParticipants(io, chat, event, payload) {
 }
 
 router.get('/', requireAuth, asyncHandler(async (req, res) => {
-  const chats = await Chat.find({ participants: req.user.sub }).populate('participants');
-  const results = [];
-  const now = new Date();
+  maybePurgeExpiredRecords();
 
-  for (const chat of chats) {
+  const now = new Date();
+  const cutoff = getRetentionCutoff(now);
+  const userId = new mongoose.Types.ObjectId(req.user.sub);
+  const chats = await Chat.find({ participants: req.user.sub })
+    .select('_id participants')
+    .populate('participants', 'userId displayName publicKey')
+    .lean();
+
+  if (chats.length === 0) {
+    return res.json([]);
+  }
+
+  const chatIds = chats.map((chat) => chat._id);
+  const visibleMatch = {
+    chat: { $in: chatIds },
+    createdAt: { $gte: cutoff },
+    expiresAt: { $gt: now },
+  };
+
+  const [lastMessages, unreadCounts] = await Promise.all([
+    Message.aggregate([
+      { $match: visibleMatch },
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $group: { _id: '$chat', message: { $first: '$$ROOT' } } },
+      {
+        $project: {
+          message: {
+            _id: '$message._id',
+            chat: '$message.chat',
+            sender: '$message.sender',
+            type: '$message.type',
+            payload: '$message.payload',
+            imageUrl: '$message.imageUrl',
+            caption: '$message.caption',
+            media: '$message.media',
+            clientId: '$message.clientId',
+            createdAt: '$message.createdAt',
+            expiresAt: '$message.expiresAt',
+            readAt: '$message.readAt',
+          },
+        },
+      },
+    ]),
+    Message.aggregate([
+      {
+        $match: {
+          chat: { $in: chatIds },
+          sender: { $ne: userId },
+          readAt: null,
+          createdAt: { $gte: cutoff },
+          expiresAt: { $gt: now },
+        },
+      },
+      { $group: { _id: '$chat', count: { $sum: 1 } } },
+    ]),
+  ]);
+
+  const lastMessageByChat = new Map(
+    lastMessages.map((entry) => [entry._id.toString(), entry.message]),
+  );
+  const unreadByChat = new Map(
+    unreadCounts.map((entry) => [entry._id.toString(), entry.count]),
+  );
+
+  const results = chats.map((chat) => {
+    const chatId = chat._id.toString();
     const peer = chat.participants.find((p) => p._id.toString() !== req.user.sub);
-    const lastMessage = await Message.findOne({
-      chat: chat._id,
-      expiresAt: mongoose.trusted({ $gt: now }),
-    }).sort({ createdAt: -1 });
-    const unreadCount = await Message.countDocuments({
-      chat: chat._id,
-      sender: mongoose.trusted({ $ne: req.user.sub }),
-      readAt: null,
-      expiresAt: mongoose.trusted({ $gt: now }),
-    });
-    results.push({
-      chatId: chat._id.toString(),
+    const lastMessage = lastMessageByChat.get(chatId);
+    return {
+      chatId,
       peer: {
         userId: peer.userId,
         displayName: peer.displayName,
         publicKey: peer.publicKey,
       },
       lastMessage: lastMessage ? toMessageDto(lastMessage) : null,
-      unreadCount,
-    });
-  }
+      unreadCount: unreadByChat.get(chatId) ?? 0,
+    };
+  });
 
   res.json(results);
 }));
 
 router.get('/:chatId/messages', requireAuth, asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  maybePurgeExpiredRecords();
+
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
-  const connection = await Connection.findOne({
+  const hasConnection = await Connection.exists({
     $or: [
       { requester: req.user.sub, recipient: mongoose.trusted({ $in: chat.participants }) },
       { recipient: req.user.sub, requester: mongoose.trusted({ $in: chat.participants }) },
     ],
     status: 'accepted',
   });
-  if (!connection) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
+  if (!hasConnection) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
-  const before = req.query.before ? req.query.before.toString() : null;
-  const requestedLimit = Number(req.query.limit || 30);
+  const now = new Date();
+  const cutoff = getRetentionCutoff(now);
+  const before = req.query.before ? req.query.before.toString().trim() : null;
+  const requestedLimit = Number(req.query.limit || DEFAULT_HISTORY_LIMIT);
   const limit = Number.isFinite(requestedLimit)
-    ? Math.max(1, Math.min(requestedLimit, 30))
-    : 30;
+    ? Math.max(1, Math.min(requestedLimit, MAX_HISTORY_LIMIT))
+    : DEFAULT_HISTORY_LIMIT;
+
   const query = {
     chat: chat._id,
-    expiresAt: mongoose.trusted({ $gt: new Date() }),
+    createdAt: mongoose.trusted({ $gte: cutoff }),
+    expiresAt: mongoose.trusted({ $gt: now }),
   };
-  if (before) query._id = mongoose.trusted({ $lt: before });
 
-  const messages = await Message.find(query).sort({ _id: -1 }).limit(limit);
+  let sort = { _id: -1 };
+  if (before) {
+    if (OBJECT_ID_PATTERN.test(before)) {
+      query._id = mongoose.trusted({ $lt: new mongoose.Types.ObjectId(before) });
+    } else {
+      const asNumber = Number(before);
+      const beforeDate = Number.isFinite(asNumber) ? new Date(asNumber) : new Date(before);
+      if (!Number.isNaN(beforeDate.getTime())) {
+        query.createdAt = mongoose.trusted({ $gte: cutoff, $lt: beforeDate });
+        sort = { createdAt: -1, _id: -1 };
+      }
+    }
+  }
+
+  const messages = await Message.find(query)
+    .select(MESSAGE_PROJECTION)
+    .sort(sort)
+    .limit(limit)
+    .lean();
   res.json(messages.map(toMessageDto).reverse());
 }));
 
 router.post('/:chatId/messages', requireAuth, validateBody(messageSchema), asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
-  const connection = await Connection.findOne({
+  const hasConnection = await Connection.exists({
     $or: [
       { requester: req.user.sub, recipient: mongoose.trusted({ $in: chat.participants }) },
       { recipient: req.user.sub, requester: mongoose.trusted({ $in: chat.participants }) },
     ],
     status: 'accepted',
   });
-  if (!connection) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
+  if (!hasConnection) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
-  let media = null;
-  if (req.body.type === 'image') {
-    const mediaId = req.body.imageUrl.slice('/api/media/'.length);
-    media = await Media.findOne({
-      _id: mediaId,
+  const mediaId = req.body.type === 'image'
+    ? req.body.imageUrl.slice('/api/media/'.length)
+    : null;
+  const [mediaExists, existingMessage] = await Promise.all([
+    mediaId
+      ? Media.exists({ _id: mediaId, chat: chat._id, uploader: req.user.sub })
+      : null,
+    Message.findOne({
       chat: chat._id,
-      uploader: req.user.sub,
-    });
-    if (!media) {
-      return res.status(400).json({ error: { code: 'INVALID_IMAGE', message: 'Upload a valid image for this chat before sending it.' } });
-    }
+      sender: req.user.sub,
+      clientId: req.body.clientId,
+    }).select(MESSAGE_PROJECTION).lean(),
+  ]);
+  if (mediaId && !mediaExists) {
+    return res.status(400).json({ error: { code: 'INVALID_IMAGE', message: 'Upload a valid image for this chat before sending it.' } });
   }
 
   const caption = req.body.type === 'image'
     ? req.body.caption?.trim() || null
     : null;
-  const existingMessage = await Message.findOne({
-    chat: chat._id,
-    sender: req.user.sub,
-    clientId: req.body.clientId,
-  });
   if (existingMessage) {
     const sameContent = existingMessage.type === req.body.type
       && (req.body.type === 'text'
@@ -167,6 +249,8 @@ router.post('/:chatId/messages', requireAuth, validateBody(messageSchema), async
   }
 
   const createdAt = new Date();
+  const retentionMs = env.RETENTION_HOURS * 3600000;
+  const expiresAt = new Date(createdAt.getTime() + retentionMs);
   const message = await Message.create({
     chat: chat._id,
     sender: req.user.sub,
@@ -174,11 +258,11 @@ router.post('/:chatId/messages', requireAuth, validateBody(messageSchema), async
     payload: req.body.type === 'text' ? req.body.payload : null,
     imageUrl: req.body.type === 'image' ? req.body.imageUrl : null,
     caption,
-    media: media?._id ?? null,
+    media: mediaExists?._id ?? null,
     clientId: req.body.clientId,
     createdAt,
-    expiresAt: new Date(createdAt.getTime() + env.CHAT_VISIBLE_DAYS * 86400000),
-    purgeAt: new Date(createdAt.getTime() + env.DB_PURGE_DAYS * 86400000),
+    expiresAt,
+    purgeAt: expiresAt,
   });
 
   const messageDto = toMessageDto(message);
@@ -188,15 +272,18 @@ router.post('/:chatId/messages', requireAuth, validateBody(messageSchema), async
 }));
 
 router.post('/:chatId/read', requireAuth, asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
+  const now = new Date();
+  const cutoff = getRetentionCutoff(now);
   const unreadMessages = await Message.find({
     chat: chat._id,
     sender: mongoose.trusted({ $ne: req.user.sub }),
     readAt: null,
-    expiresAt: mongoose.trusted({ $gt: new Date() }),
-  }).select('_id');
+    createdAt: mongoose.trusted({ $gte: cutoff }),
+    expiresAt: mongoose.trusted({ $gt: now }),
+  }).select('_id').lean();
   if (unreadMessages.length > 0) {
     const readAt = new Date();
     const messageIds = unreadMessages.map((message) => message._id.toString());
@@ -219,14 +306,14 @@ router.post('/:chatId/read', requireAuth, asyncHandler(async (req, res) => {
 }));
 
 router.post('/:chatId/messages/delete', requireAuth, validateBody(deleteMessagesSchema), asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
   const messages = await Message.find({
     chat: chat._id,
     sender: req.user.sub,
     _id: mongoose.trusted({ $in: req.body.messageIds }),
-  });
+  }).select('_id media imageUrl').lean();
   if (messages.length !== req.body.messageIds.length) {
     return res.status(404).json({ error: { code: 'MESSAGE_NOT_FOUND', message: 'One or more selected messages could not be found.' } });
   }
@@ -253,7 +340,7 @@ router.post('/:chatId/messages/delete', requireAuth, validateBody(deleteMessages
 }));
 
 router.delete('/:chatId/messages', requireAuth, asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
   await Message.deleteMany({ chat: chat._id });
@@ -265,12 +352,12 @@ router.delete('/:chatId/messages', requireAuth, asyncHandler(async (req, res) =>
 }));
 
 router.delete('/:chatId/messages/:messageId', requireAuth, asyncHandler(async (req, res) => {
-  const chat = await Chat.findById(req.params.chatId);
+  const chat = await Chat.findById(req.params.chatId).select('participants').lean();
   if (!chat || !isParticipant(chat, req.user.sub)) return res.status(404).json({ error: { code: 'CHAT_NOT_FOUND', message: 'Chat not found.' } });
 
-  const message = await Message.findOne({ _id: req.params.messageId, chat: chat._id, sender: req.user.sub });
+  const message = await Message.findOne({ _id: req.params.messageId, chat: chat._id, sender: req.user.sub }).select('_id media imageUrl').lean();
   if (!message) return res.status(404).json({ error: { code: 'MESSAGE_NOT_FOUND', message: 'Message not found.' } });
-  await message.deleteOne();
+  await Message.deleteOne({ _id: message._id });
   const mediaId = message.media
     ?? message.imageUrl?.match(/^\/api\/media\/([a-fA-F0-9]{24})$/)?.[1];
   if (mediaId) await Media.deleteOne({ _id: mediaId, chat: chat._id });

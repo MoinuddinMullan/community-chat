@@ -14,4 +14,7 @@ const connectionSchema = new mongoose.Schema({
   respondedAt: { type: Date, default: null },
 });
 
+connectionSchema.index({ requester: 1, recipient: 1, status: 1 });
+connectionSchema.index({ recipient: 1, requester: 1, status: 1 });
+
 export default mongoose.models.Connection || mongoose.model('Connection', connectionSchema);

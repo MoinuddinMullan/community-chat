@@ -11,4 +11,6 @@ const mediaSchema = new mongoose.Schema({
   purgeAt: { type: Date, required: true, expires: 0 },
 });
 
+mediaSchema.index({ createdAt: 1 });
+
 export default mongoose.models.Media || mongoose.model('Media', mediaSchema);
